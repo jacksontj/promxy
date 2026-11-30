@@ -13,13 +13,26 @@ import (
 
 	"github.com/prometheus/exporter-toolkit/web"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"gopkg.in/yaml.v2"
 
 	"github.com/jacksontj/promxy/pkg/logging"
 )
 
 func CreateAndStart(bindAddr string, logFormat string, webReadTimeout time.Duration, accessLogOut io.Writer, router http.Handler, webConfigFile string) (*http.Server, error) {
-	handler := createHandler(accessLogOut, router, logFormat)
+	handler := otelhttp.NewHandler(createHandler(accessLogOut, router, logFormat), "promxy",
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method + " " + r.URL.Path
+		}),
+		// Health checks and metrics scrapes are constant background traffic;
+		// tracing them adds noise without telling anyone anything new.
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			switch r.URL.Path {
+			case "/-/healthy", "/-/ready", "/metrics":
+				return false
+			}
+			return true
+		}))
 
 	// Prior to delegating the web server to exporter-toolkit, promxy parsed
 	// --web.config.file directly into web.TLSConfig, so TLS keys (cert_file,
