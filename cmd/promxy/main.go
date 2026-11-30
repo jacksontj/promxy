@@ -53,6 +53,7 @@ import (
 	"github.com/jacksontj/promxy/pkg/middleware"
 	"github.com/jacksontj/promxy/pkg/proxystorage"
 	"github.com/jacksontj/promxy/pkg/server"
+	"github.com/jacksontj/promxy/pkg/tracing"
 )
 
 // maxNotificationSubscribers bounds the number of concurrent live subscribers
@@ -240,6 +241,11 @@ func main() {
 	// Create base context for this daemon
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	shutdownTracing, err := tracing.Setup(ctx)
+	if err != nil {
+		logrus.Fatalf("Error setting up tracing: %v", err)
+	}
 
 	noStepSubqueryInterval := &safePromQLNoStepSubqueryInterval{}
 	noStepSubqueryInterval.Set(config.DefaultGlobalConfig.EvaluationInterval)
@@ -591,6 +597,9 @@ func main() {
 					defer cancel()
 				}
 				srv.Shutdown(ctx)
+				if err := shutdownTracing(ctx); err != nil {
+					logrus.Errorf("Error flushing traces: %v", err)
+				}
 				return
 			default:
 				logrus.Errorf("Uncaught signal: %v", sig)

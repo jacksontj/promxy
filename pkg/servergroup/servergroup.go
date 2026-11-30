@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/prometheus/storage/remote"
 	"github.com/prometheus/sigv4"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/jacksontj/promxy/pkg/logging"
 	"github.com/jacksontj/promxy/pkg/middleware"
@@ -356,7 +357,7 @@ func newRemoteReadClient(cfg *Config, u *url.URL) (remote.ReadClient, error) {
 			skip[http.CanonicalHeaderKey(k)] = struct{}{}
 		}
 	}
-	c.Client.Transport = &downstreamHeadersRoundTripper{cfg: cfg, skip: skip, next: rt}
+	c.Client.Transport = otelhttp.NewTransport(&downstreamHeadersRoundTripper{cfg: cfg, skip: skip, next: rt})
 	return c, nil
 }
 
@@ -451,7 +452,7 @@ func (s *ServerGroup) loadTargetGroupMap(targetGroupMap map[string][]*targetgrou
 
 				targets = append(targets, u.Host)
 
-				client, err := api.NewClient(api.Config{Address: u.String(), RoundTripper: s})
+				client, err := api.NewClient(api.Config{Address: u.String(), RoundTripper: otelhttp.NewTransport(s)})
 				if err != nil {
 					return err
 				}
