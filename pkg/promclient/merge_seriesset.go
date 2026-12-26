@@ -143,13 +143,55 @@ func mergeAntiAffinity(antiAffinity model.Time, dynamic bool, preferMax bool) st
 		if len(series) == 0 {
 			return nil
 		}
-		lbls := series[0].Labels()
-		merged := seriesToSampleStream(series[0])
+		merged := series[0]
 		for _, s := range series[1:] {
-			merged, _ = promhttputil.MergeSampleStream(antiAffinity, dynamic, merged, seriesToSampleStream(s), preferMax)
+			if !preferMax {
+				if full := coveringSeries(merged, s); full != nil {
+					merged = full
+					continue
+				}
+			}
+			stream, _ := promhttputil.MergeSampleStream(antiAffinity, dynamic, seriesToSampleStream(merged), seriesToSampleStream(s), preferMax)
+			merged = sampleStreamToSeries(stream, merged.Labels())
 		}
-		return sampleStreamToSeries(merged, lbls)
+		return merged
 	}
+}
+
+// coveringSeries returns the series (a if both) with a float at every timestamp
+// of the other, or nil. MergeSampleStream would return that series unchanged.
+func coveringSeries(a, b storage.Series) storage.Series {
+	ai, bi := a.Iterator(nil), b.Iterator(nil)
+	at, bt := ai.Next(), bi.Next()
+	if at == chunkenc.ValNone || bt == chunkenc.ValNone {
+		return nil
+	}
+	aCovers, bCovers := true, true
+	for at != chunkenc.ValNone || bt != chunkenc.ValNone {
+		if (at != chunkenc.ValNone && at != chunkenc.ValFloat) || (bt != chunkenc.ValNone && bt != chunkenc.ValFloat) {
+			return nil
+		}
+		switch {
+		case bt == chunkenc.ValNone || (at != chunkenc.ValNone && ai.AtT() < bi.AtT()):
+			bCovers = false
+			at = ai.Next()
+		case at == chunkenc.ValNone || bi.AtT() < ai.AtT():
+			aCovers = false
+			bt = bi.Next()
+		default:
+			at, bt = ai.Next(), bi.Next()
+		}
+		if !aCovers && !bCovers {
+			return nil
+		}
+	}
+	if ai.Err() != nil || bi.Err() != nil {
+		return nil
+	}
+	if aCovers {
+		return a
+	}
+	return b
 }
 
 // SortSeriesSet materializes ss and returns it sorted by labels, which is what
