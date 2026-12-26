@@ -645,6 +645,17 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 		})
 	}
 
+	// fillGaps marks missing steps as stale, so the engine doesn't apply lookback
+	// again. It also reports whether the result has native histograms.
+	fillGaps := func(result storage.SeriesSet) (storage.SeriesSet, bool) {
+		if s.Interval <= 0 {
+			return containsLossyHistogram(result)
+		}
+		startMs := timestamp.FromTime(s.Start.Add(-reqOffset))
+		endMs := timestamp.FromTime(s.End.Add(-reqOffset))
+		return fillStaleNaNGapsDetectHistogram(result, startMs, endMs, int64(s.Interval/time.Millisecond))
+	}
+
 	switch n := node.(type) {
 	// Some AggregateExprs can be composed (meaning they are "reentrant". If the aggregation op
 	// is reentrant/composable then we'll do so, otherwise we let it fall through to normal query mechanisms
@@ -672,7 +683,7 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 			if err := result.Err(); err != nil {
 				return nil, err
 			}
-			result, lossy = containsLossyHistogram(result)
+			result, lossy = fillGaps(result)
 			if lossy {
 				return nil, nil
 			}
@@ -754,7 +765,7 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 			if err := result.Err(); err != nil {
 				return nil, err
 			}
-			result, lossy = containsLossyHistogram(result)
+			result, lossy = fillGaps(result)
 			if lossy {
 				return nil, nil
 			}
@@ -769,7 +780,7 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 			if err := result.Err(); err != nil {
 				return nil, err
 			}
-			result, lossy := containsLossyHistogram(result)
+			result, lossy := fillGaps(result)
 			if lossy {
 				return nil, nil
 			}
@@ -859,26 +870,7 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 		if err := result.Err(); err != nil {
 			return nil, err
 		}
-		// For range queries, fill StaleNaN at step timestamps the downstream
-		// did not return a value for. The engine's per-step VectorSelector
-		// eval uses ev.lookbackDelta (5m default, not our ret.LookbackDelta
-		// hint) when peeking at the previous sample, so an isolated step
-		// sample from a sparse range output (e.g. present_over_time returning
-		// 1 at one step only) otherwise bleeds forward into every later step
-		// within the lookback window.
-		//
-		// The fill walks the whole set anyway, so it also reports whether any
-		// sample was a native histogram; a lossy result abandons pushdown and
-		// the filled set is discarded.
-		var lossy bool
-		if s.Interval > 0 {
-			startMs := timestamp.FromTime(s.Start.Add(-reqOffset))
-			endMs := timestamp.FromTime(s.End.Add(-reqOffset))
-			result, lossy = fillStaleNaNGapsDetectHistogram(result, startMs, endMs, int64(s.Interval/time.Millisecond))
-		} else {
-			// Instant query: no step grid, so no fill — detect on its own.
-			result, lossy = containsLossyHistogram(result)
-		}
+		result, lossy := fillGaps(result)
 		if lossy {
 			return nil, nil
 		}
@@ -936,7 +928,7 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 		if err := result.Err(); err != nil {
 			return nil, err
 		}
-		result, lossy := containsLossyHistogram(result)
+		result, lossy := fillGaps(result)
 		if lossy {
 			// We abandoned the pushdown — restore the original LookbackDelta
 			// so the engine's local eval uses the default lookback when it
@@ -1049,7 +1041,7 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 			if err := result.Err(); err != nil {
 				return nil, err
 			}
-			result, lossy := containsLossyHistogram(result)
+			result, lossy := fillGaps(result)
 			if lossy {
 				return nil, nil
 			}
@@ -1074,7 +1066,7 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 			if err := result.Err(); err != nil {
 				return nil, err
 			}
-			result, lossy := containsLossyHistogram(result)
+			result, lossy := fillGaps(result)
 			if lossy {
 				return nil, nil
 			}
@@ -1184,7 +1176,16 @@ func fillStaleNaNGapsDetectHistogram(ss storage.SeriesSet, startTs, endTs, inter
 		// promapi.NewSeries' list iterator requires — without buffering the
 		// source or sorting afterwards.
 		samples := make([]chunks.Sample, 0, int(steps))
-		ts := startTs
+		ts, last := startTs, startTs-interval // last sample
+		// A step is a gap if there is no sample within the interval up to it, as
+		// samples from a step-aligning downstream may be a bit early.
+		markUntil := func(end int64) {
+			for ; ts <= endTs && ts < end; ts += interval {
+				if ts-last >= interval {
+					samples = append(samples, promapi.FloatSample(ts, stale))
+				}
+			}
+		}
 		it := s.Iterator(nil)
 		for vt := it.Next(); vt != chunkenc.ValNone; vt = it.Next() {
 			var sample chunks.Sample
@@ -1200,10 +1201,9 @@ func fillStaleNaNGapsDetectHistogram(ss storage.SeriesSet, startTs, endTs, inter
 				continue
 			}
 			// Steps strictly before this sample got no value at all.
-			for ; ts <= endTs && ts < sample.T(); ts += interval {
-				samples = append(samples, promapi.FloatSample(ts, stale))
-			}
+			markUntil(sample.T())
 			samples = append(samples, sample)
+			last = sample.T()
 			if ts <= endTs && ts == sample.T() {
 				ts += interval
 			}
@@ -1212,9 +1212,7 @@ func fillStaleNaNGapsDetectHistogram(ss storage.SeriesSet, startTs, endTs, inter
 			return promapi.NewSeriesSet(nil, ss.Warnings(), err), hasHist
 		}
 		// Trailing steps past the last source sample.
-		for ; ts <= endTs; ts += interval {
-			samples = append(samples, promapi.FloatSample(ts, stale))
-		}
+		markUntil(math.MaxInt64)
 		out = append(out, promapi.NewSeries(lbls, samples))
 	}
 	return promapi.NewSeriesSet(out, ss.Warnings(), ss.Err()), hasHist
