@@ -3,12 +3,14 @@ package promclient
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -276,5 +278,61 @@ func TestMergeSeriesSetsDynamic_FixesMixedScrapeIntervals(t *testing.T) {
 	dynamic := dumpSS(t, MergeSeriesSets(staticBuffer, true, false, matrixToSeriesSet(a), matrixToSeriesSet(b)))
 	if want := "0=1 60000=1 120000=1 "; dynamic[key] != want {
 		t.Fatalf("dynamic path through MergeSeriesSets: want %q got %q", want, dynamic[key])
+	}
+}
+
+// mergeReference is the merge without the coveringSeries shortcut.
+func mergeReference(antiAffinity model.Time, dynamic, preferMax bool, series ...storage.Series) *model.SampleStream {
+	merged := seriesToSampleStream(series[0])
+	for _, s := range series[1:] {
+		merged, _ = promhttputil.MergeSampleStream(antiAffinity, dynamic, merged, seriesToSampleStream(s), preferMax)
+	}
+	return merged
+}
+
+// TestMergeCoveringSeries compares random merges with the full merge.
+func TestMergeCoveringSeries(t *testing.T) {
+	rnd := rand.New(rand.NewSource(1))
+	lbls := labels.FromStrings("__name__", "up")
+	shortcuts := 0
+	for i := 0; i < 10000; i++ {
+		var series []storage.Series
+		keep := []float64{1, 0.95, 0.5}[rnd.Intn(3)]
+		jitter := rnd.Intn(4) == 0
+		for r := 0; r < 2+rnd.Intn(2); r++ {
+			var samples []chunks.Sample
+			replicaKeep := keep
+			if rnd.Intn(2) == 0 {
+				replicaKeep = 1
+			}
+			for step := 0; step < 1+rnd.Intn(3)*10; step++ {
+				if rnd.Float64() > replicaKeep {
+					continue
+				}
+				ts := int64(step) * 15000
+				if jitter {
+					ts += rnd.Int63n(7000)
+				}
+				samples = append(samples, promapi.FloatSample(ts, float64(rnd.Intn(5))))
+			}
+			series = append(series, promapi.NewSeries(lbls, samples))
+		}
+		if coveringSeries(series[0], series[1]) != nil {
+			shortcuts++
+		}
+		antiAffinity := model.Time(rnd.Intn(4) * 10000)
+		dynamic, preferMax := rnd.Intn(2) == 0, rnd.Intn(4) == 0
+
+		want := mergeReference(antiAffinity, dynamic, preferMax, series...)
+		got := seriesToSampleStream(mergeAntiAffinity(antiAffinity, dynamic, preferMax)(series...))
+		if len(want.Values) == 0 && len(got.Values) == 0 {
+			continue
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("case %d (anti-affinity %v, dynamic %v, prefer max %v): %s", i, antiAffinity, dynamic, preferMax, diff)
+		}
+	}
+	if shortcuts < 1000 {
+		t.Fatalf("only %d cases took the shortcut", shortcuts)
 	}
 }
