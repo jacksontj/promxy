@@ -246,13 +246,13 @@ func TestUpstreamEvaluations(t *testing.T) {
 				continue
 			}
 
-			// histograms.test and native_histograms.test require feeding
-			// histogram samples back into the embedded engine. Even with
+			// histograms.test, native_histograms.test and subquery.test require
+			// feeding histogram samples back into the embedded engine. Even with
 			// NodeReplacer's histogram opt-out, when remote_read isn't
 			// configured the GetValue fallback still hits the lossy JSON
 			// path, so we restrict these suites to the remote_read config.
 			base := filepath.Base(fn)
-			if (base == "histograms.test" || base == "native_histograms.test") && psConfig != rawPSRemoteReadConfig {
+			if (base == "histograms.test" || base == "native_histograms.test" || base == "subquery.test") && psConfig != rawPSRemoteReadConfig {
 				continue
 			}
 
@@ -279,10 +279,6 @@ func TestUpstreamEvaluations(t *testing.T) {
 				// comparison ordering after delayed name removal) that the
 				// proxy rewrite doesn't yet handle.
 				"operators.test",
-				// subquery.test: promxy disables the rewrite for
-				// subquery descendants, so the proxy path falls back on raw
-				// Querier-based eval; some cases miss data.
-				"subquery.test",
 				// collision.test: cmd.start = 4s makes the upstream
 				// atModifierTestCases sweep generate a range query at
 				// [iq.evalTime - 1m, iq.evalTime + 1m] starting at -59.2s,

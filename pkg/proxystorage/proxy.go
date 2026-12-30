@@ -623,6 +623,11 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 	// time, etc.; see promql.AtModifierUnsafeFunctions) — is a regular
 	// QueryRange.
 	queryDownstream := func(queryStr string) storage.SeriesSet {
+		// A subquery window can contain no step at all. The engine evaluates that
+		// to nothing, but downstreams reject a range that ends before it starts.
+		if s.End.Before(s.Start) {
+			return storage.EmptySeriesSet()
+		}
 		if s.Interval <= 0 {
 			return state.client.Query(ctx, queryStr, s.Start.Add(-reqOffset))
 		}
@@ -994,9 +999,9 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 		// timestamp and the outer eval window is irrelevant.
 		var subEnd time.Time
 		if n.Timestamp != nil {
-			subEnd = timestamp.Time(*n.Timestamp).Add(-n.Offset)
+			subEnd = timestamp.Time(*n.Timestamp).Add(-n.OriginalOffset)
 		} else {
-			subEnd = s.End.Add(-n.Offset)
+			subEnd = s.End.Add(-n.OriginalOffset)
 		}
 		subEvalStmt.End = subEnd
 
@@ -1010,10 +1015,16 @@ func (p *ProxyStorage) NodeReplacer(ctx context.Context, s *parser.EvalStmt, nod
 		if n.Timestamp != nil {
 			subStart = subEnd.Add(-n.Range)
 		} else {
-			subStart = s.Start.Add(-n.Offset).Add(-n.Range)
+			subStart = s.Start.Add(-n.OriginalOffset).Add(-n.Range)
 		}
-		subEvalStmt.Start = subStart.Truncate(subEvalStmt.Interval)
-		if subEvalStmt.Start.Before(subStart) {
+		// Use the same step grid as the engine: multiples of the step since the
+		// Unix epoch, starting strictly after subStart. Time.Truncate counts from
+		// year 1 instead, which differs for steps such as 7m or 1w, so shift by the
+		// distance between the two grids.
+		epoch := timestamp.Time(0)
+		phase := epoch.Sub(epoch.Truncate(subEvalStmt.Interval))
+		subEvalStmt.Start = subStart.Add(-phase).Truncate(subEvalStmt.Interval).Add(phase)
+		if !subEvalStmt.Start.After(subStart) {
 			subEvalStmt.Start = subEvalStmt.Start.Add(subEvalStmt.Interval)
 		}
 

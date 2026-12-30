@@ -1,0 +1,33 @@
+# promxy must query downstreams for the same subquery window that the engine reads.
+#
+# max() drops all labels, so every config has the same expectations.
+load 1m
+    m 0+1x60
+
+# An offset on the subquery itself shifts the window.
+eval instant at 40m min_over_time(max(m)[5m:1m] offset 30m)
+    {} 6
+
+eval instant at 40m min_over_time(max(m)[5m:1m] @ 2400 offset 30m)
+    {} 6
+
+eval instant at 10m min_over_time(max(m)[5m:1m] offset -30m)
+    {} 36
+
+eval range from 40m to 45m step 1m min_over_time(max(m)[5m:1m] offset 30m)
+    {} 6 7 8 9 10 11
+
+# No step falls inside the window.
+eval instant at 630s absent_over_time(max(m)[10s:1m])
+    {} 1
+
+eval instant at 40m30s absent_over_time(max(m)[10s:1m] offset 30m)
+    {} 1
+
+# The step grid is aligned to the Unix epoch, a Thursday. A grid aligned to a Monday misses every sample here.
+clear
+load 1w
+    m 0+1x10
+
+eval instant at 5w count_over_time(max(m)[4w:1w])
+    {} 4

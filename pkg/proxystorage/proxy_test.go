@@ -182,6 +182,69 @@ func TestNodeReplacer(t *testing.T) {
 				"sum(foo) @ 4800 to 8200 step 5m0s",
 			},
 		},
+		// An offset on the subquery itself shifts the downstream window the same way
+		{
+			in:  "sum(foo{})[1h:5m] offset 30m",
+			out: "sum()[1h:5m] offset 30m",
+			queries: []string{
+				"sum(foo) @ 4800 to 8200 step 5m0s",
+			},
+		},
+		{
+			in:  "sum(foo{})[1h:5m] offset -30m",
+			out: "sum()[1h:5m] offset -30m",
+			queries: []string{
+				"sum(foo) @ 8400 to 11800 step 5m0s",
+			},
+		},
+		{
+			in:  "sum(foo{})[1h:5m] @ 9700 offset 30m",
+			out: "sum()[1h:5m] @ 9700.000 offset 30m",
+			queries: []string{
+				"sum(foo) @ 4500 to 7900 step 5m0s",
+			},
+		},
+		// Steps are multiples of the interval since the Unix epoch, as in the engine
+		{
+			in:  "sum(foo{})[6m:7m]",
+			out: "sum()[6m:7m]",
+			queries: []string{
+				"sum(foo) @ 9660 to 10000 step 7m0s",
+			},
+		},
+		// The window is left-open: a step exactly at its start is not needed
+		{
+			in:  "sum(foo{})[1h:5m] offset 100s",
+			out: "sum()[1h:5m] offset 1m40s",
+			queries: []string{
+				"sum(foo) @ 6600 to 9900 step 5m0s",
+			},
+		},
+		// A single step, exactly at the end of the window
+		{
+			in:  "sum(foo{})[10s:1m] offset 40s",
+			out: "sum()[10s:1m] offset 40s",
+			queries: []string{
+				"sum(foo) @ 9960 to 9960 step 1m0s",
+			},
+		},
+		// No step falls inside the window: nothing is sent downstream
+		{
+			in:  "sum(foo{})[10s:1m]",
+			out: "sum()[10s:1m]",
+		},
+		{
+			in:  "sum(foo{} @ 500)[10s:1m]",
+			out: "sum()[10s:1m]",
+		},
+		// Too far from the epoch for a time.Duration
+		{
+			in:  "sum(foo{})[10m:7m] @ 1700000000000",
+			out: "sum()[10m:7m] @ 1700000000000.000",
+			queries: []string{
+				"sum(foo) @ 1699999999740 to 1700000000000 step 7m0s",
+			},
+		},
 
 		// BinaryExpr
 		// If it is a VectorSelector + scalar -- we expect it to work
